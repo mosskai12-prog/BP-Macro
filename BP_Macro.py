@@ -1,277 +1,489 @@
 import sys
+import ctypes
 import threading
 import time
+from dataclasses import dataclass
 
-from PySide6.QtCore import QObject, Signal, Slot, Property
-from PySide6.QtGui import QGuiApplication
-from PySide6.QtQml import QQmlApplicationEngine
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+from PyQt6.QtGui import QFont, QColor, QPainter, QPen
+from PyQt6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QFrame, QLabel, QPushButton,
+    QVBoxLayout, QHBoxLayout, QGridLayout, QStackedWidget, QSlider,
+    QComboBox, QCheckBox, QLineEdit, QMessageBox
+)
 
 try:
     from pynput import keyboard, mouse
 except ImportError:
-    keyboard = None
-    mouse = None
+    keyboard = mouse = None
 
-IS_WINDOWS = sys.platform == "win32"
 
-if IS_WINDOWS:
-    import ctypes
-    user32 = ctypes.windll.user32
-    INPUT_MOUSE = 0
-    INPUT_KEYBOARD = 1
-    KEYEVENTF_KEYUP = 0x0002
-    MOUSEEVENTF_LEFTDOWN = 0x0002
-    MOUSEEVENTF_LEFTUP = 0x0004
-    ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+# ---------- Windows input (SendInput) ----------
+user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+KEYEVENTF_KEYUP = 0x0002
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_XDOWN = 0x0080
+MOUSEEVENTF_XUP = 0x0100
+XBUTTON1 = 0x0001
+XBUTTON2 = 0x0002
 
-    class MOUSEINPUT(ctypes.Structure):
-        _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
-                    ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
-                    ("time", ctypes.c_ulong), ("dwExtraInfo", ULONG_PTR)]
+ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
 
-    class KEYBDINPUT(ctypes.Structure):
-        _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort),
-                    ("dwFlags", ctypes.c_ulong), ("time", ctypes.c_ulong),
-                    ("dwExtraInfo", ULONG_PTR)]
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
+                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("dwExtraInfo", ULONG_PTR)]
 
-    class INPUT_UNION(ctypes.Union):
-        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort),
+                ("dwFlags", ctypes.c_ulong), ("time", ctypes.c_ulong),
+                ("dwExtraInfo", ULONG_PTR)]
 
-    class INPUT(ctypes.Structure):
-        _anonymous_ = ("u",)
-        _fields_ = [("type", ctypes.c_ulong), ("u", INPUT_UNION)]
+class INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
 
-    def send_key(vk, up=False):
-        flags = KEYEVENTF_KEYUP if up else 0
-        packet = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, flags, 0, 0))
-        user32.SendInput(1, ctypes.byref(packet), ctypes.sizeof(INPUT))
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", ctypes.c_ulong), ("u", INPUT_UNION)]
 
-    def send_left(up=False):
-        flags = MOUSEEVENTF_LEFTUP if up else MOUSEEVENTF_LEFTDOWN
-        packet = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(0, 0, 0, flags, 0, 0))
-        user32.SendInput(1, ctypes.byref(packet), ctypes.sizeof(INPUT))
-else:
-    def send_key(vk, up=False):
-        pass
-    def send_left(up=False):
-        pass
+def send_key(vk, up=False):
+    if not user32:
+        return
+    flags = KEYEVENTF_KEYUP if up else 0
+    inp = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, flags, 0, 0))
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
-VK = {"E":0x45,"P":0x50,"F":0x46,"G":0x47,"Q":0x51,"R":0x52,"T":0x54,
-      "1":0x31,"2":0x32,"3":0x33,"4":0x34,"5":0x35}
+def send_left(up=False):
+    if not user32:
+        return
+    flags = MOUSEEVENTF_LEFTUP if up else MOUSEEVENTF_LEFTDOWN
+    inp = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(0, 0, 0, flags, 0, 0))
+    user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
-QML = 'import QtQuick\nimport QtQuick.Controls\nimport QtQuick.Layouts\n\nApplicationWindow {\n    id: win\n    visible: true\n    width: 1020\n    height: 700\n    minimumWidth: 850\n    minimumHeight: 600\n    title: "BP Macro"\n    color: "#0a0e16"\n    property string page: "Edit Macro"\n\n    Rectangle {\n        anchors.fill: parent\n        gradient: Gradient {\n            GradientStop { position: 0; color: "#101a2a" }\n            GradientStop { position: 1; color: "#090d14" }\n        }\n    }\n\n    RowLayout {\n        anchors.fill: parent\n        spacing: 0\n\n        Rectangle {\n            Layout.preferredWidth: 235\n            Layout.fillHeight: true\n            color: "#0d1420"\n            border.color: "#202d40"\n            ColumnLayout {\n                anchors.fill: parent\n                anchors.margins: 18\n                spacing: 9\n\n                RowLayout {\n                    spacing: 11\n                    Rectangle {\n                        width: 46; height: 46; radius: 14\n                        gradient: Gradient {\n                            GradientStop { position: 0; color: "#e7f0ff" }\n                            GradientStop { position: 1; color: "#78a7f4" }\n                        }\n                        Text { anchors.centerIn: parent; text: "BP"; color: "#101a2b"; font.pixelSize: 19; font.bold: true }\n                    }\n                    ColumnLayout {\n                        spacing: 2\n                        Text { text: "BP MACRO"; color: "#f1f5fc"; font.pixelSize: 17; font.bold: true; letterSpacing: 1 }\n                        Text { text: "MACRO CONTROL"; color: "#71829c"; font.pixelSize: 8; font.bold: true; letterSpacing: 1.5 }\n                    }\n                }\n\n                Rectangle { Layout.fillWidth: true; height: 1; color: "#202d40"; Layout.topMargin: 12; Layout.bottomMargin: 8 }\n                Text { text: "WORKSPACES"; color: "#71839d"; font.pixelSize: 9; font.bold: true; letterSpacing: 1.8 }\n\n                Repeater {\n                    model: [\n                        {n:"Edit Macro", i:"✣", d:"Edit then select"},\n                        {n:"Drag Macro", i:"⌁", d:"Hold and drag"},\n                        {n:"Instant Build", i:"▦", d:"Build sequence"},\n                        {n:"Pickup Macro", i:"⇩", d:"Pickup action"},\n                        {n:"Crosshair", i:"⌖", d:"Overlay"}\n                    ]\n                    delegate: Rectangle {\n                        Layout.fillWidth: true\n                        height: 53\n                        radius: 10\n                        color: win.page === modelData.n ? "#1b2b43" : navHover.containsMouse ? "#172233" : "transparent"\n                        border.color: win.page === modelData.n ? "#36547d" : "transparent"\n                        RowLayout {\n                            anchors.fill: parent\n                            anchors.leftMargin: 12\n                            anchors.rightMargin: 12\n                            spacing: 12\n                            Text { text: modelData.i; color: win.page === modelData.n ? "#a6c7ff" : "#8998ad"; font.pixelSize: 19; Layout.preferredWidth: 22; horizontalAlignment: Text.AlignHCenter }\n                            ColumnLayout {\n                                spacing: 2\n                                Text { text: modelData.n; color: "#e9eff9"; font.pixelSize: 12; font.bold: true }\n                                Text { text: modelData.d; color: "#74849b"; font.pixelSize: 9 }\n                            }\n                            Item { Layout.fillWidth: true }\n                            Rectangle { visible: win.page === modelData.n; width: 5; height: 5; radius: 3; color: "#83b2ff" }\n                        }\n                        MouseArea {\n                            id: navHover\n                            anchors.fill: parent\n                            hoverEnabled: true\n                            cursorShape: Qt.PointingHandCursor\n                            onClicked: {\n                                win.page = modelData.n\n                                bridge.setPage(modelData.n)\n                            }\n                        }\n                    }\n                }\n\n                Item { Layout.fillHeight: true }\n\n                Rectangle {\n                    Layout.fillWidth: true\n                    height: 72\n                    radius: 12\n                    color: "#142033"\n                    border.color: "#2a3b55"\n                    RowLayout {\n                        anchors.fill: parent\n                        anchors.margins: 12\n                        spacing: 9\n                        Rectangle { width: 8; height: 8; radius: 4; color: bridge.active ? "#4bdba1" : "#748198" }\n                        ColumnLayout {\n                            spacing: 2\n                            Text { text: "MACRO ENGINE"; color: "#7c90ad"; font.pixelSize: 8; font.bold: true; letterSpacing: 1 }\n                            Text { text: bridge.active ? "Enabled" : "Paused"; color: "#edf3fc"; font.pixelSize: 12; font.bold: true }\n                        }\n                        Item { Layout.fillWidth: true }\n                        Switch { checked: bridge.active; onToggled: bridge.setActive(checked) }\n                    }\n                }\n                Text { text: "BP MACRO  •  WINDOWS"; color: "#53647c"; font.pixelSize: 8 }\n            }\n        }\n\n        ColumnLayout {\n            Layout.fillWidth: true\n            Layout.fillHeight: true\n            spacing: 0\n\n            Rectangle {\n                Layout.fillWidth: true\n                height: 62\n                color: "#0c121d"\n                border.color: "#1c293b"\n                RowLayout {\n                    anchors.fill: parent\n                    anchors.leftMargin: 28\n                    anchors.rightMargin: 28\n                    Text { text: "CONTROL PANEL   /   " + win.page.toUpperCase(); color: "#93a3ba"; font.pixelSize: 9; font.bold: true; letterSpacing: 1.3 }\n                    Item { Layout.fillWidth: true }\n                    Rectangle { width: 7; height: 7; radius: 4; color: bridge.active ? "#4bdba1" : "#748198" }\n                    Text { text: bridge.active ? "ENGINE ACTIVE" : "ENGINE PAUSED"; color: "#a9b8cd"; font.pixelSize: 9; font.bold: true }\n                    Text { text: "×"; color: "#9aa9bd"; font.pixelSize: 21; MouseArea { anchors.fill: parent; onClicked: Qt.quit() } }\n                }\n            }\n\n            Flickable {\n                Layout.fillWidth: true\n                Layout.fillHeight: true\n                clip: true\n                contentHeight: mainColumn.implicitHeight + 60\n\n                ColumnLayout {\n                    id: mainColumn\n                    width: parent.width - 64\n                    anchors.horizontalCenter: parent.horizontalCenter\n                    anchors.top: parent.top\n                    anchors.topMargin: 30\n                    spacing: 18\n\n                    ColumnLayout {\n                        spacing: 5\n                        Text { text: win.page; color: "#f1f5fc"; font.pixelSize: 30; font.bold: true }\n                        Text {\n                            text: win.page === "Edit Macro"\n                                  ? "Repeat your edit and select inputs while holding a mouse side button."\n                                  : win.page === "Drag Macro"\n                                    ? "Hold your edit key and drag across tiles. Left mouse is held automatically."\n                                    : "Macro workspace"\n                            color: "#8b9bb1"; font.pixelSize: 11\n                        }\n                    }\n\n                    Rectangle {\n                        visible: win.page === "Edit Macro"\n                        Layout.fillWidth: true\n                        radius: 15\n                        color: "#111b2a"\n                        border.color: "#293b54"\n                        implicitHeight: keysColumn.implicitHeight + 36\n                        ColumnLayout {\n                            id: keysColumn\n                            anchors.fill: parent\n                            anchors.margins: 19\n                            spacing: 15\n                            Text { text: "INPUT CONFIGURATION"; color: "#87a0c2"; font.pixelSize: 9; font.bold: true; letterSpacing: 1.5 }\n                            GridLayout {\n                                columns: 2\n                                Layout.fillWidth: true\n                                columnSpacing: 15\n                                rowSpacing: 13\n                                Text { text: "Trigger button"; color: "#e3ebf7"; font.pixelSize: 12; font.bold: true }\n                                ComboBox {\n                                    id: triggerBox\n                                    model: ["SIDE 1", "SIDE 2"]\n                                    currentIndex: 0\n                                    Layout.preferredWidth: 190\n                                    onActivated: bridge.setTrigger(currentText)\n                                }\n                                Text { text: "Edit key"; color: "#e3ebf7"; font.pixelSize: 12; font.bold: true }\n                                ComboBox {\n                                    id: editBox\n                                    model: ["E","F","G","Q","R","T","P","1","2","3","4","5"]\n                                    currentIndex: 0\n                                    Layout.preferredWidth: 190\n                                    onActivated: bridge.setEditKey(currentText)\n                                }\n                                Text { text: "Select key"; color: "#e3ebf7"; font.pixelSize: 12; font.bold: true }\n                                ComboBox {\n                                    id: selectBox\n                                    model: ["P","E","F","G","Q","R","T","1","2","3","4","5"]\n                                    currentIndex: 0\n                                    Layout.preferredWidth: 190\n                                    onActivated: bridge.setSelectKey(currentText)\n                                }\n                            }\n                        }\n                    }\n\n                    Rectangle {\n                        visible: win.page === "Edit Macro"\n                        Layout.fillWidth: true\n                        radius: 15\n                        color: "#111b2a"\n                        border.color: "#293b54"\n                        implicitHeight: timingColumn.implicitHeight + 36\n                        ColumnLayout {\n                            id: timingColumn\n                            anchors.fill: parent\n                            anchors.margins: 19\n                            spacing: 14\n                            Text { text: "TIMING"; color: "#87a0c2"; font.pixelSize: 9; font.bold: true; letterSpacing: 1.5 }\n\n                            TimingControl { label: "Edit hold"; hint: "How long the edit key stays down"; value: 10; onChangedValue: bridge.setEditHold(value) }\n                            TimingControl { label: "Gap"; hint: "Delay between edit and select"; value: 6; onChangedValue: bridge.setGap(value) }\n                            TimingControl { label: "Select hold"; hint: "How long the select key stays down"; value: 8; onChangedValue: bridge.setSelectHold(value) }\n                            TimingControl { label: "Pause"; hint: "Wait before repeating"; value: 0; onChangedValue: bridge.setPause(value) }\n                        }\n                    }\n\n                    Rectangle {\n                        visible: win.page === "Drag Macro"\n                        Layout.fillWidth: true\n                        radius: 15\n                        color: "#111b2a"\n                        border.color: "#293b54"\n                        implicitHeight: dragColumn.implicitHeight + 38\n                        ColumnLayout {\n                            id: dragColumn\n                            anchors.fill: parent\n                            anchors.margins: 21\n                            spacing: 15\n                            RowLayout {\n                                Text { text: "DRAG EDIT"; color: "#87a0c2"; font.pixelSize: 9; font.bold: true; letterSpacing: 1.5 }\n                                Item { Layout.fillWidth: true }\n                                Rectangle {\n                                    radius: 8; color: "#17382f"; border.color: "#2a604e"\n                                    implicitWidth: 75; implicitHeight: 25\n                                    Text { anchors.centerIn: parent; text: "HOLD E"; color: "#83e2b9"; font.pixelSize: 9; font.bold: true }\n                                }\n                            }\n                            Text { text: "Automatic mouse hold"; color: "#f0f5fc"; font.pixelSize: 18; font.bold: true }\n                            Text {\n                                text: "1. Hold your edit key.\\n2. BP Macro holds left mouse automatically.\\n3. Move across the tiles to select them.\\n4. Release your edit key to release left mouse."\n                                color: "#a4b2c6"; font.pixelSize: 12; lineHeight: 1.5\n                            }\n                            TimingControl { label: "Activation delay"; hint: "Delay before left mouse is held"; value: 0; onChangedValue: bridge.setDragDelay(value) }\n                            Text { text: "The drag mode uses the Edit key selected on the Edit Macro page."; color: "#778ba6"; font.pixelSize: 10; wrapMode: Text.WordWrap }\n                        }\n                    }\n\n                    Rectangle {\n                        visible: win.page !== "Edit Macro" && win.page !== "Drag Macro"\n                        Layout.fillWidth: true\n                        height: 130\n                        radius: 15\n                        color: "#111b2a"\n                        border.color: "#293b54"\n                        Text { anchors.centerIn: parent; text: "This macro page is not implemented yet."; color: "#a0aec2"; font.pixelSize: 12 }\n                    }\n\n                    Rectangle {\n                        Layout.fillWidth: true\n                        height: 64\n                        radius: 13\n                        color: "#172438"\n                        border.color: "#304662"\n                        RowLayout {\n                            anchors.fill: parent\n                            anchors.margins: 15\n                            spacing: 10\n                            Rectangle { width: 8; height: 8; radius: 4; color: bridge.active ? "#4bdba1" : "#748198" }\n                            ColumnLayout {\n                                spacing: 2\n                                Text { text: bridge.active ? "Macro engine enabled" : "Macro engine paused"; color: "#edf3fc"; font.pixelSize: 11; font.bold: true }\n                                Text { text: bridge.status; color: "#91a2b9"; font.pixelSize: 9 }\n                            }\n                            Item { Layout.fillWidth: true }\n                            Switch { checked: bridge.active; onToggled: bridge.setActive(checked) }\n                        }\n                    }\n                }\n            }\n        }\n    }\n\n    component TimingControl: RowLayout {\n        property string label: ""\n        property string hint: ""\n        property int value: 0\n        signal changedValue(int value)\n        spacing: 14\n        ColumnLayout {\n            Layout.fillWidth: true\n            spacing: 3\n            Text { text: parent.label; color: "#e2eaf6"; font.pixelSize: 12; font.bold: true }\n            Text { text: parent.hint; color: "#7487a1"; font.pixelSize: 9 }\n        }\n        Slider {\n            id: timingSlider\n            from: 0\n            to: 100\n            stepSize: 1\n            value: parent.value\n            Layout.preferredWidth: 230\n            onMoved: parent.changedValue(Math.round(value))\n        }\n        Rectangle {\n            width: 70; height: 29; radius: 8\n            color: "#1a283b"; border.color: "#344a68"\n            Text { anchors.centerIn: parent; text: Math.round(timingSlider.value) + " ms"; color: "#dce8fa"; font.pixelSize: 10; font.bold: true }\n        }\n    }\n}\n'
+
+@dataclass
+class MacroSettings:
+    edit_key: str = "e"
+    select_key: str = "p"
+    edit_hold: int = 10
+    gap: int = 6
+    select_hold: int = 8
+    pause: int = 0
+    trigger: str = "SIDE 1"
+
+
+class SignalBus(QObject):
+    status = pyqtSignal(str)
+    active = pyqtSignal(bool)
+
 
 class MacroEngine:
-    def __init__(self, bridge):
-        self.bridge = bridge
+    def __init__(self, bus):
+        self.bus = bus
+        self.settings = MacroSettings()
         self.enabled = True
-        self.mode = "Edit Macro"
-        self.trigger = "SIDE 1"
-        self.edit_key = "E"
-        self.select_key = "P"
-        self.edit_hold = 10
-        self.gap = 6
-        self.select_hold = 8
-        self.pause = 0
-        self.drag_delay = 0
-        self.drag_down = False
+        self.running = False
         self.stop_event = threading.Event()
-        self.worker = None
         self.lock = threading.Lock()
-        self.k_listener = None
-        self.m_listener = None
+        self.keyboard_listener = None
+        self.mouse_listener = None
+        self.hotkeys = {}
+        self.current_macro = "Edit Macro"
 
-    def start(self):
-        if not IS_WINDOWS:
-            self.bridge.setStatus("This input engine requires Windows 10/11.")
+    def start_listeners(self):
+        if keyboard is None:
+            self.bus.status.emit("Install requirements to enable input")
             return
-        if keyboard is None or mouse is None:
-            self.bridge.setStatus("Missing pynput. Install the requirements shown in setup.")
-            return
-        self.k_listener = keyboard.Listener(on_press=self.key_down, on_release=self.key_up)
-        self.m_listener = mouse.Listener(on_click=self.mouse_click)
-        self.k_listener.daemon = True
-        self.m_listener.daemon = True
-        self.k_listener.start()
-        self.m_listener.start()
+        self.keyboard_listener = keyboard.Listener(on_press=self.on_key_press,
+                                                   on_release=self.on_key_release)
+        self.mouse_listener = mouse.Listener(on_click=self.on_mouse_click)
+        self.keyboard_listener.daemon = True
+        self.mouse_listener.daemon = True
+        self.keyboard_listener.start()
+        self.mouse_listener.start()
 
-    @staticmethod
-    def key_name(key):
+    def _key_name(self, key):
         try:
             return key.char.upper() if key.char else key.name.upper()
         except Exception:
             return str(key).replace("Key.", "").upper()
 
-    def key_down(self, key):
-        if not self.enabled:
-            return
-        if self.mode == "Drag Macro" and self.key_name(key) == self.edit_key and not self.drag_down:
-            if self.drag_delay:
-                time.sleep(self.drag_delay / 1000.0)
-            send_left(False)
-            self.drag_down = True
-            self.bridge.setStatus("Drag edit active — move across tiles.")
+    def on_key_press(self, key):
+        name = self._key_name(key)
+        if (self.current_macro == "Drag Macro" and self.enabled
+                and name == self.settings.edit_key.upper()):
+            if not self.running:
+                self.running = True
+                send_left(False)
 
-    def key_up(self, key):
-        if self.mode == "Drag Macro" and self.key_name(key) == self.edit_key and self.drag_down:
-            send_left(True)
-            self.drag_down = False
-            self.bridge.setStatus("Drag edit released.")
-
-    def mouse_click(self, x, y, button, pressed):
-        if not self.enabled or self.mode != "Edit Macro":
-            return
-        wanted = {"SIDE 1": mouse.Button.x1, "SIDE 2": mouse.Button.x2}.get(self.trigger)
-        if button == wanted:
-            if pressed:
-                self.start_loop()
-            else:
-                self.stop_event.set()
-                self.bridge.setStatus("Edit Macro stopped.")
-
-    def start_loop(self):
-        with self.lock:
-            if self.worker and self.worker.is_alive():
-                return
-            self.stop_event.clear()
-            self.worker = threading.Thread(target=self.loop, daemon=True)
-            self.worker.start()
-        self.bridge.setStatus("Edit Macro running.")
-
-    def loop(self):
-        edit_vk = VK.get(self.edit_key, ord(self.edit_key[0]))
-        select_vk = VK.get(self.select_key, ord(self.select_key[0]))
-        try:
-            while not self.stop_event.is_set() and self.enabled:
-                send_key(edit_vk)
-                if self.stop_event.wait(self.edit_hold / 1000.0): break
-                send_key(edit_vk, True)
-                if self.stop_event.wait(self.gap / 1000.0): break
-                send_key(select_vk)
-                if self.stop_event.wait(self.select_hold / 1000.0): break
-                send_key(select_vk, True)
-                if self.stop_event.wait(self.pause / 1000.0): break
-        finally:
-            send_key(edit_vk, True)
-            send_key(select_vk, True)
-
-    def set_mode(self, mode):
-        if self.drag_down:
-            send_left(True)
-            self.drag_down = False
-        self.stop_event.set()
-        self.mode = mode
-        self.bridge.setStatus(mode + " selected.")
-
-    def set_enabled(self, enabled):
-        self.enabled = bool(enabled)
-        if not self.enabled:
-            self.stop_event.set()
-            if self.drag_down:
+    def on_key_release(self, key):
+        name = self._key_name(key)
+        if self.current_macro == "Drag Macro" and name == self.settings.edit_key.upper():
+            if self.running:
                 send_left(True)
-                self.drag_down = False
-        self.bridge.setStatus("Macro engine enabled." if enabled else "Macro engine paused.")
+                self.running = False
 
-    def shutdown(self):
+    def on_mouse_click(self, x, y, button, pressed):
+        if self.settings.trigger == "SIDE 1" and button == mouse.Button.x1:
+            self._trigger(pressed)
+        elif self.settings.trigger == "SIDE 2" and button == mouse.Button.x2:
+            self._trigger(pressed)
+
+    def _trigger(self, down):
+        if not self.enabled or self.current_macro != "Edit Macro":
+            return
+        if down:
+            self.start_macro()
+        else:
+            self.stop_macro()
+
+    def toggle_macro(self, name):
+        self.current_macro = name
+        if name == "Edit Macro":
+            self.enabled = not self.enabled
+            self.bus.active.emit(self.enabled)
+            self.bus.status.emit("Edit Macro " + ("enabled" if self.enabled else "disabled"))
+        else:
+            self.bus.status.emit(name + " selected (preset UI only)")
+
+    def start_macro(self):
+        with self.lock:
+            if self.running or not self.enabled:
+                return
+            self.running = True
+            self.stop_event.clear()
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def stop_macro(self):
         self.stop_event.set()
-        if self.drag_down:
-            send_left(True)
-            self.drag_down = False
-        for listener in (self.k_listener, self.m_listener):
-            try:
-                if listener: listener.stop()
-            except Exception:
-                pass
+        with self.lock:
+            self.running = False
+
+    def _loop(self):
+        s = self.settings
+        vk_edit = ord(s.edit_key.upper()[0])
+        vk_select = ord(s.select_key.upper()[0])
+        try:
+            while not self.stop_event.is_set():
+                send_key(vk_edit)
+                time.sleep(max(0, s.edit_hold) / 1000)
+                send_key(vk_edit, True)
+                if self.stop_event.wait(max(0, s.gap) / 1000):
+                    break
+                send_key(vk_select)
+                time.sleep(max(0, s.select_hold) / 1000)
+                send_key(vk_select, True)
+                if self.stop_event.wait(max(0, s.pause) / 1000):
+                    break
+        finally:
+            send_key(vk_edit, True)
+            send_key(vk_select, True)
+            with self.lock:
+                self.running = False
 
 
-class Bridge(QObject):
-    statusChanged = Signal()
-    activeChanged = Signal()
+class Stepper(QWidget):
+    changed = pyqtSignal(int)
+    def __init__(self, value, minimum=0, maximum=100, suffix=" ms"):
+        super().__init__()
+        self.value = value
+        self.minimum, self.maximum, self.suffix = minimum, maximum, suffix
+        self.setFixedSize(92, 28)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
 
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor("#51545e"), 1))
+        p.setBrush(QColor("#17191f"))
+        p.drawRoundedRect(0, 0, self.width()-1, self.height()-1, 7, 7)
+        p.setPen(QColor("#c7c9d0"))
+        p.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold))
+        p.drawText(7, 19, "−")
+        p.drawText(27, 19, f"{self.value}{self.suffix}")
+        p.drawText(75, 19, "+")
+    def mousePressEvent(self, event):
+        x = event.position().x()
+        self.value = max(self.minimum, min(self.maximum, self.value + (1 if x > 60 else -1 if x < 22 else 0)))
+        self.changed.emit(self.value)
+        self.update()
+
+
+class Toggle(QCheckBox):
+    def __init__(self, checked=True):
+        super().__init__()
+        self.setChecked(checked)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("""
+        QCheckBox::indicator { width:42px; height:22px; border-radius:11px;
+            background:#343740; border:1px solid #565a64; }
+        QCheckBox::indicator:checked { background:#dfe1e6; border:1px solid #aeb2ba; }
+        """)
+
+
+class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self._status = "Starting input engine..."
-        self._active = True
-        self.macros = MacroEngine(self)
+        self.setWindowTitle("BP Macro")
+        self.setMinimumSize(900, 650)
+        self.resize(960, 680)
+        self.setStyleSheet("""
+        QMainWindow { background:#090b10; }
+        QWidget { color:#e8ebf2; font-family:'Segoe UI'; }
+        QLabel { background:transparent; }
+        QPushButton { border:0; }
+        QStatusBar { color:#9aa4b5; background:#10141c; }
+        """)
+        self.bus = SignalBus()
+        self.engine = MacroEngine(self.bus)
+        self.bus.status.connect(self.set_status)
+        self.bus.active.connect(self.set_active)
+        self.build_ui()
+        self.engine.start_listeners()
 
-    @Property(str, notify=statusChanged)
-    def status(self):
-        return self._status
+    def build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QHBoxLayout(root)
+        outer.setContentsMargins(0,0,0,0)
+        outer.setSpacing(0)
 
-    @Property(bool, notify=activeChanged)
-    def active(self):
-        return self._active
+        side = QFrame()
+        side.setFixedWidth(220)
+        side.setStyleSheet("background:#10141c;border-right:1px solid #202938;")
+        sl = QVBoxLayout(side); sl.setContentsMargins(18,20,14,18); sl.setSpacing(9)
 
-    @Slot(str)
-    def setStatus(self, text):
-        self._status = str(text)
-        self.statusChanged.emit()
+        brand = QHBoxLayout()
+        logo = QLabel("ᴮᴾ")
+        logo.setFixedSize(48,48); logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo.setStyleSheet("background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #dce8ff,stop:1 #6d91d7);color:#101827;border-radius:14px;font-size:21px;font-weight:900;")
+        btxt = QVBoxLayout()
+        name = QLabel("BP Macro"); name.setStyleSheet("font-size:18px;font-weight:800;color:#f3f6fc;")
+        ver = QLabel("V E R S I O N   2"); ver.setStyleSheet("font-size:7px;color:#777b86;")
+        btxt.addWidget(name); btxt.addWidget(ver)
+        brand.addWidget(logo); brand.addSpacing(5); brand.addLayout(btxt); brand.addStretch()
+        sl.addLayout(brand); sl.addSpacing(17)
 
-    @Slot(bool)
-    def setActive(self, enabled):
-        self._active = bool(enabled)
-        self.macros.set_enabled(enabled)
-        self.activeChanged.emit()
+        self.nav_buttons = {}
+        nav_items = [("✥","Edit Macro"),("▣","Drag Macro"),("▦","Instant Build"),
+                     ("⇩","Pickup Macro"),("⌖","Crosshair"),("ϟ","Flex Macro")]
+        for icon, label in nav_items:
+            btn = QPushButton(f"{icon}   {label}")
+            btn.setFixedHeight(34); btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(self.nav_style(label == "Edit Macro"))
+            btn.clicked.connect(lambda checked=False, n=label: self.select_page(n))
+            self.nav_buttons[label] = btn
+            sl.addWidget(btn)
+        sl.addSpacing(6)
+        divider = QFrame(); divider.setFixedHeight(1); divider.setStyleSheet("background:#292b32;")
+        sl.addWidget(divider)
+        settings_btn = QPushButton("☷   Settings"); settings_btn.setFixedHeight(34)
+        settings_btn.setStyleSheet(self.nav_style(False)); settings_btn.clicked.connect(lambda: self.select_page("Settings"))
+        sl.addWidget(settings_btn)
+        sl.addSpacing(7)
+        hot = QLabel("H O T K E Y S"); hot.setStyleSheet("font-size:8px;color:#666b77;font-weight:700;")
+        sl.addWidget(hot)
+        for key, label, color in [("SIDE 1","Edit Macro","#35d99a"),("SIDE 2","Drag Macro","#747987"),
+                                  ("CAPS","Instant Build","#747987")]:
+            row = QHBoxLayout()
+            k = QLabel(key); k.setFixedWidth(28); k.setStyleSheet("font-size:9px;color:#8b909b;")
+            l = QLabel(label); l.setStyleSheet("font-size:9px;color:#aeb1ba;")
+            dot = QLabel("●"); dot.setStyleSheet(f"font-size:9px;color:{color};")
+            row.addWidget(k); row.addWidget(l); row.addStretch(); row.addWidget(dot)
+            sl.addLayout(row)
+        sl.addStretch()
+        footer = QLabel("DRAG EDIT  •  HOLD E")
+        footer.setStyleSheet("font-size:7px;color:#555a65;")
+        sl.addWidget(footer)
 
-    @Slot(str)
-    def setPage(self, page):
-        self.macros.set_mode(page)
+        content = QFrame(); content.setStyleSheet("background:#0b0f16;")
+        cl = QVBoxLayout(content); cl.setContentsMargins(30,0,30,24); cl.setSpacing(0)
+        top = QHBoxLayout()
+        crumbs = QLabel("System   Edit Macro")
+        crumbs.setStyleSheet("font-size:10px;color:#9ba0ab;")
+        self.active_dot = QLabel("●")
+        self.active_dot.setStyleSheet("color:#35d99a;font-size:10px;")
+        self.active_text = QLabel("Macro engine active")
+        self.active_text.setStyleSheet("font-size:9px;color:#aeb2bb;")
+        close = QPushButton("—   ×"); close.setFixedWidth(48)
+        close.setStyleSheet("QPushButton{color:#747985;background:transparent;border:0;font-size:12px;} QPushButton:hover{color:white;}")
+        close.clicked.connect(self.close)
+        top.addWidget(crumbs); top.addStretch(); top.addWidget(self.active_dot); top.addWidget(self.active_text); top.addSpacing(12); top.addWidget(close)
+        cl.addLayout(top); cl.addSpacing(24)
 
-    @Slot(str)
-    def setTrigger(self, value):
-        self.macros.trigger = value
+        self.stack = QStackedWidget()
+        self.edit_page = self.make_edit_page()
+        self.other_page = self.make_other_page()
+        self.stack.addWidget(self.edit_page); self.stack.addWidget(self.other_page)
+        cl.addWidget(self.stack)
+        outer.addWidget(side); outer.addWidget(content)
 
-    @Slot(str)
-    def setEditKey(self, value):
-        self.macros.edit_key = value.upper()
+    def nav_style(self, selected):
+        bg = "#30333b" if selected else "transparent"
+        bg = "#202d43" if selected else "transparent"
+        fg = "#eaf1ff" if selected else "#9ca8ba"
+        return f"""QPushButton{{text-align:left;padding-left:13px;background:{bg};border:0;border-radius:8px;color:{fg};font-size:12px;font-weight:600;}}
+        QPushButton:hover{{background:#1b2637;color:#f5f7fb;}}"""
 
-    @Slot(str)
-    def setSelectKey(self, value):
-        self.macros.select_key = value.upper()
+    def section_label(self, text):
+        l = QLabel(text.upper())
+        l.setStyleSheet("font-size:9px;color:#71809a;font-weight:800;letter-spacing:2px;")
+        return l
 
-    @Slot(int)
-    def setEditHold(self, value):
-        self.macros.edit_hold = value
+    def make_edit_page(self):
+        page = QWidget(); layout = QVBoxLayout(page); layout.setContentsMargins(0,0,0,0); layout.setSpacing(0)
+        layout.addWidget(self.section_label("Loop"))
+        title = QLabel("Edit Macro"); title.setStyleSheet("font-size:23px;font-weight:750;color:#f0f1f4;")
+        layout.addWidget(title)
+        subtitle = QLabel("Hold the trigger and the macro repeats: Edit key, then Select key")
+        subtitle.setStyleSheet("font-size:11px;color:#8996aa;")
+        layout.addWidget(subtitle); layout.addSpacing(18)
+        layout.addWidget(self.section_label("Keys")); layout.addSpacing(8)
 
-    @Slot(int)
-    def setGap(self, value):
-        self.macros.gap = value
+        self.edit_combo = self.combo(["E","F","G","Q","R","T","P","1","2","3"], "E")
+        self.select_combo = self.combo(["P","E","F","G","Q","R","T","1","2","3"], "P")
+        self.trigger_combo = self.combo(["SIDE 1","SIDE 2","CAPS LOCK"], "SIDE 1")
+        grid = QGridLayout(); grid.setHorizontalSpacing(12); grid.setVerticalSpacing(7)
+        for r, (label, widget, desc) in enumerate([
+            ("Trigger key","trigger","key you hold"),
+            ("Edit key","edit","sent first"),
+            ("Select key","select","sent second")]):
+            lab = QLabel(label); lab.setStyleSheet("font-size:10px;color:#d5d7dd;font-weight:600;")
+            de = QLabel(desc); de.setStyleSheet("font-size:8px;color:#777c88;")
+            grid.addWidget(lab,r,0); grid.addWidget(de,r,1)
+            w = {"trigger":self.trigger_combo,"edit":self.edit_combo,"select":self.select_combo}[widget]
+            grid.addWidget(w,r,2,alignment=Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(grid); layout.addSpacing(18)
+        layout.addWidget(self.section_label("Timing")); layout.addSpacing(8)
 
-    @Slot(int)
-    def setSelectHold(self, value):
-        self.macros.select_hold = value
+        self.steppers = {}
+        timing = QGridLayout(); timing.setHorizontalSpacing(12); timing.setVerticalSpacing(8)
+        descriptions = [("Edit hold","edit key stays down",10),("Gap","between edit and select",6),
+                        ("Select hold","select key stays down",8),("Pause","wait before it repeats",0)]
+        for r,(label,desc,val) in enumerate(descriptions):
+            a=QLabel(label); a.setStyleSheet("font-size:10px;font-weight:600;")
+            b=QLabel(desc); b.setStyleSheet("font-size:8px;color:#777c88;")
+            st=Stepper(val); st.changed.connect(lambda v, key=label: self.set_timing(key,v))
+            self.steppers[label]=st
+            timing.addWidget(a,r,0); timing.addWidget(b,r,1); timing.addWidget(st,r,2,alignment=Qt.AlignmentFlag.AlignRight)
+        layout.addLayout(timing); layout.addSpacing(16)
+        self.summary = QLabel("SIDE 1   hold   →   E   10 ms   →   P   8 ms   →   0 ms")
+        self.summary.setStyleSheet("font-size:8px;color:#9297a2;")
+        layout.addWidget(self.summary); layout.addStretch()
 
-    @Slot(int)
-    def setPause(self, value):
-        self.macros.pause = value
+        active = QFrame(); active.setFixedHeight(42)
+        active.setStyleSheet("QFrame{background:#353840;border:1px solid #555963;border-radius:8px;}")
+        al=QHBoxLayout(active); al.setContentsMargins(12,4,12,4)
+        self.active_indicator=QLabel("●"); self.active_indicator.setStyleSheet("color:#35d99a;font-size:10px;")
+        at=QVBoxLayout(); at.setSpacing(0)
+        a1=QLabel("Active"); a1.setStyleSheet("font-size:10px;font-weight:700;")
+        a2=QLabel("Hold your selected trigger to run the macro"); a2.setStyleSheet("font-size:8px;color:#9297a2;")
+        at.addWidget(a1); at.addWidget(a2)
+        self.toggle=Toggle(True); self.toggle.stateChanged.connect(self.toggle_engine)
+        al.addWidget(self.active_indicator); al.addLayout(at); al.addStretch(); al.addWidget(self.toggle)
+        layout.addWidget(active)
+        self.edit_combo.currentTextChanged.connect(self.update_summary)
+        self.select_combo.currentTextChanged.connect(self.update_summary)
+        self.trigger_combo.currentTextChanged.connect(self.update_summary)
+        return page
 
-    @Slot(int)
-    def setDragDelay(self, value):
-        self.macros.drag_delay = value
+    def combo(self, items, current):
+        c=QComboBox(); c.addItems(items); c.setCurrentText(current); c.setFixedSize(92,27)
+        c.setStyleSheet("""QComboBox{background:#171f2c;border:1px solid #2c3a50;border-radius:8px;padding-left:11px;color:#edf2fb;font-size:11px;}
+        QComboBox:hover{border:1px solid #5475a8;}
+        QComboBox::drop-down{border:0;width:20px;} QComboBox QAbstractItemView{background:#171f2c;color:#eee;selection-background-color:#30496e;}""")
+        return c
 
-    @Slot()
-    def shutdown(self):
-        self.macros.shutdown()
+    def make_other_page(self):
+        p=QWidget(); l=QVBoxLayout(p); l.setContentsMargins(0,0,0,0)
+        self.other_title=QLabel("Macro")
+        self.other_title.setStyleSheet("font-size:23px;font-weight:750;")
+        l.addWidget(self.section_label("System")); l.addWidget(self.other_title)
+        self.other_info=QLabel("Choose a macro from the left navigation.")
+        self.other_info.setWordWrap(True); self.other_info.setStyleSheet("font-size:12px;color:#aab0bd;line-height:1.5;")
+        l.addWidget(self.other_info)
+        l.addStretch()
+        return p
+
+    def set_timing(self, label, value):
+        setattr(self.engine.settings, {"Edit hold":"edit_hold","Gap":"gap","Select hold":"select_hold","Pause":"pause"}[label], value)
+        self.update_summary()
+
+    def update_summary(self):
+        s=self.engine.settings
+        s.edit_key=self.edit_combo.currentText().lower()
+        s.select_key=self.select_combo.currentText().lower()
+        s.trigger=self.trigger_combo.currentText()
+        self.summary.setText(f"{s.trigger}   hold   →   {s.edit_key.upper()}   {s.edit_hold} ms   →   {s.select_key.upper()}   {s.select_hold} ms   →   {s.pause} ms")
+
+    def toggle_engine(self, state):
+        self.engine.enabled = bool(state)
+        if not state and self.engine.running:
+            send_left(True)
+            self.engine.running = False
+        self.bus.active.emit(bool(state))
+        self.bus.status.emit("Macro engine " + ("active" if state else "paused"))
+
+    def set_active(self, active):
+        self.active_dot.setStyleSheet("color:#35d99a;font-size:10px;" if active else "color:#747985;font-size:10px;")
+        self.active_text.setText("Macro engine active" if active else "Macro engine paused")
+        self.active_indicator.setStyleSheet("color:#35d99a;font-size:10px;" if active else "color:#747985;font-size:10px;")
+        self.toggle.blockSignals(True); self.toggle.setChecked(active); self.toggle.blockSignals(False)
+
+    def set_status(self, status):
+        self.statusBar().showMessage(status, 3000)
+
+    def select_page(self, name):
+        if name == "Edit Macro":
+            self.engine.current_macro = "Edit Macro"
+            if self.engine.running:
+                send_left(True)
+                self.engine.running = False
+            self.stack.setCurrentIndex(0)
+        else:
+            self.engine.current_macro = name
+            if self.engine.running:
+                send_left(True)
+                self.engine.running = False
+            self.stack.setCurrentIndex(1)
+            self.other_title.setText(name)
+            if name == "Drag Macro":
+                self.other_info.setText("Hold E and move your mouse across the edit tiles. BP Macro holds left mouse while E is down, then releases it when E is released.")
+            else:
+                self.other_info.setText("This page is a visual placeholder. Drag Macro is implemented; other macro engines are not yet configured.")
+        for n,b in self.nav_buttons.items():
+            b.setStyleSheet(self.nav_style(n == name))
+
+    def closeEvent(self, event):
+        self.engine.stop_macro()
+        if self.engine.running:
+            send_left(True)
+            self.engine.running = False
+        else:
+            # Defensive release in case Windows still has a synthetic button-down.
+            send_left(True)
+        try:
+            if self.engine.keyboard_listener: self.engine.keyboard_listener.stop()
+            if self.engine.mouse_listener: self.engine.mouse_listener.stop()
+        except Exception:
+            pass
+        event.accept()
 
 
 def main():
-    app = QGuiApplication(sys.argv)
-    app.setApplicationName("BP Macro")
-    bridge = Bridge()
-    engine = QQmlApplicationEngine()
-    engine.rootContext().setContextProperty("bridge", bridge)
-    engine.loadData(QML.encode("utf-8"))
-    if not engine.rootObjects():
-        print("QML failed to load. Check that PySide6 is installed correctly.")
-        return 1
-    app.aboutToQuit.connect(bridge.shutdown)
-    bridge.macros.start()
-    if keyboard is None or mouse is None:
-        bridge.setStatus("Install pynput: py -m pip install pynput")
-    elif not IS_WINDOWS:
-        bridge.setStatus("Windows is required for macro input.")
-    return app.exec()
-
+    if sys.platform != "win32":
+        print("This application is designed for Windows 10/11.")
+    app = QApplication(sys.argv)
+    app.setFont(QFont("Segoe UI", 9))
+    window = MainWindow()
+    window.show()
+    if keyboard is None:
+        QMessageBox.warning(window, "Missing packages",
+            "Input listeners are not installed.\nRun: py -m pip install PyQt6 pynput\nThen reopen BP Macro.")
+    sys.exit(app.exec())
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()
